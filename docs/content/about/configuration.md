@@ -116,6 +116,7 @@ storage:
   filesystem:
     rootdirectory: /var/lib/registry
     maxthreads: 100
+    writebuffersize: 4096
   azure:
     accountname: accountname
     accountkey: base64encodedaccountkey
@@ -216,10 +217,9 @@ middleware:
         keypairid: cloudfrontkeypairid
         duration: 3000s
         ipfilteredby: awsregion
-        awsregion: us-east-1, use-east-2
+        awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
-  storage:
     - name: redirect
       options:
         baseurl: https://example.com/
@@ -290,8 +290,6 @@ redis:
   maxidleconns: 16
   poolsize: 64
   connmaxidletime: 300s
-  tls:
-    enabled: false
 health:
   storagedriver:
     enabled: true
@@ -385,6 +383,18 @@ system. By default, the access logging system outputs to stdout in
 [Combined Log Format](https://httpd.apache.org/docs/2.4/logs.html#combined).
 Access logging can be disabled by setting the boolean flag `disabled` to `true`.
 
+By default, the access log shows the address of the connection, which is the
+proxy or load balancer when the registry runs behind one. Set `proxyheaders` to
+`true` to log the client address from the `X-Forwarded-For` header instead,
+falling back to `X-Real-Ip` and then to the connection address. Clients can set
+these headers themselves, so only enable it when every request comes through a
+proxy that overwrites them.
+
+```yaml
+accesslog:
+  proxyheaders: true
+```
+
 ## `hooks`
 
 ```yaml
@@ -424,6 +434,8 @@ Permitted values are `error`, `warn`, `info` and `debug`. The default is
 storage:
   filesystem:
     rootdirectory: /var/lib/registry
+    maxthreads: 100
+    writebuffersize: 4096
   azure:
     accountname: accountname
     accountkey: base64encodedaccountkey
@@ -759,7 +771,7 @@ middleware:
         keypairid: cloudfrontkeypairid
         duration: 3000s
         ipfilteredby: awsregion
-        awsregion: us-east-1, use-east-2
+        awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
 ```
@@ -1274,6 +1286,7 @@ proxy:
   username: [username]
   password: [password]
   ttl: 168h
+  rangepassthrough: false
 ```
 
 The `proxy` structure allows a registry to be configured as a pull-through cache
@@ -1282,10 +1295,53 @@ to an upstream registry such as Docker Hub. See
 for more information. Pushing to a registry configured as a pull-through cache
 is unsupported.
 
+For upstreams that use Bearer authentication, configure an HTTPS `remoteurl`.
+By default, the token service must use the same hostname and effective port as
+the upstream, including for anonymous pulls. Docker Hub's `registry-1.docker.io`
+also trusts `auth.docker.io` on HTTPS port 443.
+
+If the upstream advertises a separate token service, list its exact HTTPS origin
+in `trustedrealms`. Each listed origin may receive the upstream credentials.
+For example, a token endpoint at `https://auth.example.com/token` uses this configuration.
+
+```yaml
+proxy:
+  remoteurl: https://registry.example.com
+  trustedrealms: ["https://auth.example.com"]
+```
+
+Entries accept an optional port and trailing slash. Wildcards, user information,
+paths, queries, and fragments are invalid. To replace the entire list from the
+environment, set `REGISTRY_PROXY_TRUSTEDREALMS='["https://auth.example.com"]'`.
+Token requests may follow redirects only within the initial token service's origin.
+
+The registry at `remoteurl` may use a private address. When it redirects a pull
+to a different scheme, hostname, or port, the cache resolves the destination
+locally and connects only to public IP addresses. This also applies with a
+forward proxy, including `socks5h`. HTTP and HTTPS proxies must allow `CONNECT`
+to the numeric destination IP and port, including port 80 for plain HTTP.
+
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
-| `remoteurl`| yes     | The URL for the repository on Docker Hub.             |
+| `remoteurl`| yes     | The URL of the upstream registry.                     |
+| `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
+
+Set `proxy.rangepassthrough: true` or
+`REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
+Omitting the setting or setting it to `false` preserves the existing cache-miss
+behavior. This option does not disable Range support for cached blobs: cache
+hits retain local serving or storage redirects. Ordinary GET requests still
+fetch and cache the complete blob, and HEAD requests keep their existing path.
+
+With pass-through enabled, the upstream interprets `Range` and `If-Range`.
+Its `206` response (including multipart ranges) is relayed without assembling
+pieces or verifying the whole blob digest. If the upstream ignores Range or
+`If-Range` selects the full representation, its `200` response is also relayed
+without caching. An unsatisfiable range is relayed as `416`, including its
+`Content-Range` and body. Traffic consisting only of Range requests therefore
+does not populate the registry's complete blob cache.
 
 To enable pulling private repositories (e.g. `batman/robin`), specify one of the
 following authentication methods for the pull-through cache to authenticate with
@@ -1299,13 +1355,15 @@ access the private repositories.
 
 ### `exec`
 
-Run a custom exec-based [Docker credential helper](https://github.com/docker/docker-credential-helpers)
-to retrieve the credentials to authenticate with the upstream registry.
+The cache runs a [Docker credential helper](https://github.com/docker/docker-credential-helpers)
+to look up credentials. For Bearer authentication, it passes the token service's
+hostname to the helper, including the port if the token URL specifies one.
+For Basic authentication, it passes the upstream registry's hostname and any explicit port.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `command` | yes      | The command to execute.                               |
-| `lifetime`| no       | The expiry period of the credentials. The credentials returned by the command is reused through the configured lifetime, then the command will be re-executed to retrieve new credentials. If set to zero, the command will be executed for every request. If not set, the command will only be executed once. |
+| `lifetime`| no       | How long to reuse credentials for each origin. If omitted, successful lookups never expire. Set to zero to run the helper on every lookup. |
 
 
 > **Note**: These private repositories are stored in the proxy cache's storage.
@@ -1379,7 +1437,7 @@ index manifests uploaded to the registry.
 
 ##### `platforms`
 
-Set `platformexist` to `all` (the default) to validate all platform images exist.
+Set `platforms` to `all` (the default) to validate all platform images exist.
 The registry will validate that the images referenced by the index exist in the
 registry before accepting the image index.
 

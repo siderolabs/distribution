@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"reflect"
@@ -143,6 +144,41 @@ func setupRegistry(tlsCfg *registryTLSConfig, addr string) (*Registry, error) {
 	}
 	config.Storage = map[string]configuration.Parameters{"inmemory": map[string]any{}}
 	return NewRegistry(context.Background(), config)
+}
+
+func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
+	for _, tc := range []struct {
+		name, remote, realm, wantErr string
+	}{
+		{"missing upstream", "", "https://issuer.example", "proxy.remoteurl"},
+		{"HTTP upstream", "http://registry.example", "https://issuer.example", "proxy.remoteurl"},
+		{"invalid realm", "https://registry.example", "https://issuer.example?secret", "proxy.trustedrealms[0]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &configuration.Configuration{
+				Proxy: configuration.Proxy{RemoteURL: tc.remote, TrustedRealms: []string{tc.realm}},
+			}
+			_, err := NewRegistry(t.Context(), cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("expected an error identifying %s without exposing credentials, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestRegistryReadHeaderTimeout(t *testing.T) {
+	registry, err := setupRegistry(nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.Shutdown(t.Context())
+
+	if got := registry.server.ReadHeaderTimeout; got != 5*time.Second {
+		t.Errorf("ReadHeaderTimeout = %v, want 5s", got)
+	}
+	if got := registry.server.ReadTimeout; got != 0 {
+		t.Errorf("ReadTimeout = %v, want 0 for blob uploads", got)
+	}
 }
 
 func TestGracefulShutdown(t *testing.T) {
@@ -542,5 +578,41 @@ func TestConfigureLoggingFormatterLogStash(t *testing.T) {
 	}
 	if _, ok := got["func"]; ok {
 		t.Error(`unexpected "func" field`)
+	}
+}
+
+func TestAccessLogProxyHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    string
+	}{
+		{name: "no headers", want: "192.0.2.10 "},
+		{name: "x-forwarded-for", headers: map[string]string{"X-Forwarded-For": "203.0.113.7, 10.0.0.1"}, want: "203.0.113.7 "},
+		{name: "x-real-ip", headers: map[string]string{"X-Real-Ip": "2001:db8::7"}, want: "2001:db8::7 "},
+		{name: "invalid header", headers: map[string]string{"X-Forwarded-For": "not-an-ip"}, want: "192.0.2.10 "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen string
+			app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen = r.RemoteAddr
+			})
+			var buf bytes.Buffer
+			handler := accessLogHandler(&buf, app, true)
+
+			r := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+			r.RemoteAddr = "192.0.2.10:51234"
+			for k, v := range tc.headers {
+				r.Header.Set(k, v)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+
+			if !strings.HasPrefix(buf.String(), tc.want) {
+				t.Errorf("access log line %q does not start with %q", buf.String(), tc.want)
+			}
+			if seen != "192.0.2.10:51234" {
+				t.Errorf("wrapped handler saw RemoteAddr %q, want the original address", seen)
+			}
+		})
 	}
 }
